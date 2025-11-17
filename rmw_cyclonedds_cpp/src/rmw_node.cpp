@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <iomanip>
 #include <map>
 #include <set>
@@ -5054,42 +5055,70 @@ static rmw_ret_t check_for_service_reader_writer(const CddsCS & client, bool * i
 {
   std::vector<dds_instance_handle_t> rds, wrs;
   assert(is_available != nullptr && !*is_available);
-  if (get_matched_endpoints(client.pub->enth, dds_get_matched_subscriptions, rds) < 0 ||
-    get_matched_endpoints(client.sub->enth, dds_get_matched_publications, wrs) < 0)
-  {
-    RMW_SET_ERROR_MSG("rmw_service_server_is_available: failed to get reader/writer matches");
-    return RMW_RET_ERROR;
-  }
-  // first extract all service ids from matched readers
-  std::set<std::string> needles;
-  for (const auto & rdih : rds) {
-    auto rd = get_matched_subscription_data(client.pub->enth, rdih);
-    std::string serviceid;
-    if (rd && get_user_data_key(rd->qos, "serviceid", serviceid)) {
-      needles.insert(serviceid);
+  
+  // Fix for lifecycle service discovery race condition (GitHub issue ros2/rmw_cyclonedds#74)
+  // Retry discovery check multiple times with small delays to allow DDS endpoint matching
+  // to catch up with graph cache. This prevents false negatives during rapid node startup.
+  const int max_retries = 10;  // 10 attempts = ~200ms max total delay
+  const int retry_delay_ms = 20;  // 20ms between attempts
+  
+  for (int attempt = 0; attempt < max_retries; ++attempt) {
+    rds.clear();
+    wrs.clear();
+    
+    if (get_matched_endpoints(client.pub->enth, dds_get_matched_subscriptions, rds) < 0 ||
+      get_matched_endpoints(client.sub->enth, dds_get_matched_publications, wrs) < 0)
+    {
+      RMW_SET_ERROR_MSG("rmw_service_server_is_available: failed to get reader/writer matches");
+      return RMW_RET_ERROR;
     }
-  }
-  if (needles.empty()) {
-    // if no services advertising a serviceid have been matched, but there
-    // are matched request readers and response writers, then we fall back
-    // to the old method of simply requiring the existence of matches.
-    *is_available = !rds.empty() && !wrs.empty();
-  } else {
-    // scan the writers to see if there is at least one response writer
-    // matching a discovered request reader
-    for (const auto & wrih : wrs) {
-      auto wr = get_matched_publication_data(client.sub->enth, wrih);
+    
+    // first extract all service ids from matched readers
+    std::set<std::string> needles;
+    for (const auto & rdih : rds) {
+      auto rd = get_matched_subscription_data(client.pub->enth, rdih);
       std::string serviceid;
-      if (wr &&
-        get_user_data_key(
-          wr->qos, "serviceid",
-          serviceid) && needles.find(serviceid) != needles.end())
-      {
-        *is_available = true;
-        break;
+      if (rd && get_user_data_key(rd->qos, "serviceid", serviceid)) {
+        needles.insert(serviceid);
       }
     }
+    
+    bool found_match = false;
+    if (needles.empty()) {
+      // if no services advertising a serviceid have been matched, but there
+      // are matched request readers and response writers, then we fall back
+      // to the old method of simply requiring the existence of matches.
+      found_match = !rds.empty() && !wrs.empty();
+    } else {
+      // scan the writers to see if there is at least one response writer
+      // matching a discovered request reader
+      for (const auto & wrih : wrs) {
+        auto wr = get_matched_publication_data(client.sub->enth, wrih);
+        std::string serviceid;
+        if (wr &&
+          get_user_data_key(
+            wr->qos, "serviceid",
+            serviceid) && needles.find(serviceid) != needles.end())
+        {
+          found_match = true;
+          break;
+        }
+      }
+    }
+    
+    if (found_match) {
+      *is_available = true;
+      return RMW_RET_OK;
+    }
+    
+    // If not found and we have more attempts, wait before retry
+    if (attempt < max_retries - 1) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(retry_delay_ms));
+    }
   }
+  
+  // After all retries, service is not available
+  *is_available = false;
   return RMW_RET_OK;
 }
 
